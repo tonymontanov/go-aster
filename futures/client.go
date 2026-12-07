@@ -5,7 +5,8 @@ DESCRIPTION:
 Futures-profile client. Composes the domain sub-clients (Trading / Account /
 MarketData / Stream) over the shared resources of the root aster.Client
 (REST transport, signer, config, logger). WS connections (market + user data)
-are created lazily by the StreamClient on first Watch* call.
+are created lazily by the StreamClient on first Watch* call and live until
+Close (this client's or the root aster.Client's).
 
 MAIN FUNCTIONS:
   - NewClient(parent)      : constructor (also wired into aster.Client.Futures()
@@ -66,6 +67,11 @@ func (c *Client) MarketData() *MarketDataClient { return c.marketData }
 
 // Stream returns the WS streams domain sub-client.
 func (c *Client) Stream() *StreamClient { return c.stream }
+
+// Close stops the WS connections of the profile (market and user data) and
+// the listenKey keepalive loop. Idempotent. Called by aster.Client.Close for
+// the sub-client returned by aster.Client.Futures().
+func (c *Client) Close() error { return c.stream.Close() }
 
 // internal shortcuts for sub-clients.
 func (c *Client) logger() aster.Logger          { return c.parent.Logger() }

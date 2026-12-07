@@ -20,7 +20,11 @@ handler. Handlers run sequentially in the read loop. Unknown event types are
 logged at debug level and dropped.
 
 LIFETIME:
-The ctx of the FIRST Watch* call owns the connection and the keepalive loop.
+The connection and the keepalive loop live until StreamClient.Close: the
+first Watch* call only starts them, its ctx does not own them. The ctx of
+every Watch* call scopes ITS handlers: when it is cancelled, the handler and
+the errHandler registered by that call are removed (other handlers stay; the
+connection stays up even with no handlers left, until Close).
 */
 
 package futures
@@ -57,14 +61,25 @@ func (s *StreamClient) WatchOrderUpdates(ctx context.Context, handler func(types
 		return err
 	}
 
+	var entry *orderHandlerEntry = &orderHandlerEntry{fn: handler}
+	var errEntry *errHandlerEntry = newErrHandlerEntry(errHandler)
 	s.userMu.Lock()
-	s.orderHandlers = append(s.orderHandlers, handler)
-	if errHandler != nil {
-		s.userErrHandlers = append(s.userErrHandlers, errHandler)
+	if s.closed {
+		s.userMu.Unlock()
+		return userStreamClosed(errHandler)
 	}
+	s.orderHandlers = append(s.orderHandlers, entry)
+	if errEntry != nil {
+		s.userErrHandlers = append(s.userErrHandlers, errEntry)
+	}
+	s.ensureUserStreamLocked(ctx)
 	s.userMu.Unlock()
 
-	return s.ensureUserStream(ctx)
+	s.removeOnDone(ctx, func() {
+		s.orderHandlers = withoutEntry(s.orderHandlers, entry)
+		s.userErrHandlers = withoutEntry(s.userErrHandlers, errEntry)
+	})
+	return nil
 }
 
 /*
@@ -84,23 +99,90 @@ func (s *StreamClient) WatchAccountUpdates(ctx context.Context, handler func(typ
 		return err
 	}
 
+	var entry *accountHandlerEntry = &accountHandlerEntry{fn: handler}
+	var errEntry *errHandlerEntry = newErrHandlerEntry(errHandler)
 	s.userMu.Lock()
-	s.accountHandlers = append(s.accountHandlers, handler)
-	if errHandler != nil {
-		s.userErrHandlers = append(s.userErrHandlers, errHandler)
+	if s.closed {
+		s.userMu.Unlock()
+		return userStreamClosed(errHandler)
 	}
+	s.accountHandlers = append(s.accountHandlers, entry)
+	if errEntry != nil {
+		s.userErrHandlers = append(s.userErrHandlers, errEntry)
+	}
+	s.ensureUserStreamLocked(ctx)
 	s.userMu.Unlock()
 
-	return s.ensureUserStream(ctx)
+	s.removeOnDone(ctx, func() {
+		s.accountHandlers = withoutEntry(s.accountHandlers, entry)
+		s.userErrHandlers = withoutEntry(s.userErrHandlers, errEntry)
+	})
+	return nil
 }
 
-// ensureUserStream lazily creates and starts the user-data connection and
-// the listenKey keepalive loop. Idempotent.
-func (s *StreamClient) ensureUserStream(ctx context.Context) error {
-	s.userMu.Lock()
-	defer s.userMu.Unlock()
-	if s.userStarted {
+// orderHandlerEntry / accountHandlerEntry / errHandlerEntry — one handler
+// registered by one Watch* call. The pointer is the identity by which the
+// call's ctx removes exactly its own handler.
+type orderHandlerEntry struct{ fn func(types.OrderUpdate) }
+type accountHandlerEntry struct{ fn func(types.AccountUpdate) }
+type errHandlerEntry struct{ fn func(error) }
+
+// newErrHandlerEntry wraps a non-nil errHandler; nil stays nil.
+func newErrHandlerEntry(errHandler func(error)) *errHandlerEntry {
+	if errHandler == nil {
 		return nil
+	}
+	return &errHandlerEntry{fn: errHandler}
+}
+
+// withoutEntry returns a copy of list without e. Copy-on-write: dispatch
+// iterates a snapshot of the old slice without holding userMu. A nil e (no
+// errHandler was registered) returns list unchanged.
+func withoutEntry[T any](list []*T, e *T) []*T {
+	if e == nil {
+		return list
+	}
+	var out []*T = make([]*T, 0, len(list))
+	var i int
+	for i = 0; i < len(list); i++ {
+		if list[i] != e {
+			out = append(out, list[i])
+		}
+	}
+	return out
+}
+
+// removeOnDone runs remove under userMu once ctx is cancelled. A ctx that can
+// never be cancelled (context.Background) arms nothing.
+func (s *StreamClient) removeOnDone(ctx context.Context, remove func()) {
+	if ctx == nil || ctx.Done() == nil {
+		return
+	}
+	context.AfterFunc(ctx, func() {
+		s.userMu.Lock()
+		remove()
+		s.userMu.Unlock()
+	})
+}
+
+// userStreamClosed — the error of a user-data Watch* after Close.
+func userStreamClosed(errHandler func(error)) error {
+	var err error = ws.ErrConnClosed
+	if errHandler != nil {
+		errHandler(err)
+	}
+	return err
+}
+
+/*
+ensureUserStreamLocked lazily creates and starts the user-data connection and
+the listenKey keepalive loop. Idempotent. Caller holds userMu. Neither the
+connection nor the keepalive loop depends on ctx cancellation — both stop on
+Close; ctx contributes its values only.
+*/
+func (s *StreamClient) ensureUserStreamLocked(ctx context.Context) {
+	if s.userStarted {
+		return
 	}
 
 	var cfg aster.Config = s.c.config()
@@ -117,9 +199,10 @@ func (s *StreamClient) ensureUserStream(ctx context.Context) error {
 
 	s.user = ws.NewRawConn(toWsConfig(cfg), urlFn, s.dispatchUserEvent, cfg.Logger, cfg.Metrics)
 	s.user.Start(ctx)
-	go s.keepaliveLoop(ctx, cfg.WS.ListenKeyKeepaliveInterval)
+	var keepaliveCtx context.Context
+	keepaliveCtx, s.userStop = context.WithCancel(context.WithoutCancel(ctx))
+	go s.keepaliveLoop(keepaliveCtx, cfg.WS.ListenKeyKeepaliveInterval)
 	s.userStarted = true
-	return nil
 }
 
 // createListenKey — POST /fapi/v3/listenKey. Returns the active listenKey
@@ -164,6 +247,7 @@ func (s *StreamClient) keepaliveListenKey(ctx context.Context) error {
 
 // keepaliveLoop extends the listenKey periodically. A failed keepalive kicks
 // the connection: the redial POSTs a fresh key, which also re-arms validity.
+// Runs until Close cancels ctx (a PUT aborted by Close is not an error).
 func (s *StreamClient) keepaliveLoop(ctx context.Context, interval time.Duration) {
 	var renewals = s.c.metrics().Counter("aster_ws_listen_key_renewals_total")
 	var ticker *time.Ticker = time.NewTicker(interval)
@@ -176,6 +260,9 @@ func (s *StreamClient) keepaliveLoop(ctx context.Context, interval time.Duration
 		}
 		var err error = s.keepaliveListenKey(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.c.logger().Warn("stream: listenKey keepalive failed, bouncing user stream", aster.Err(err))
 			s.notifyUserError(err)
 			s.user.Kick()
@@ -189,11 +276,11 @@ func (s *StreamClient) keepaliveLoop(ctx context.Context, interval time.Duration
 // handler.
 func (s *StreamClient) notifyUserError(err error) {
 	s.userMu.RLock()
-	var handlers []func(error) = s.userErrHandlers
+	var handlers []*errHandlerEntry = s.userErrHandlers
 	s.userMu.RUnlock()
 	var i int
 	for i = 0; i < len(handlers); i++ {
-		handlers[i](err)
+		handlers[i].fn(err)
 	}
 }
 
@@ -216,11 +303,11 @@ func (s *StreamClient) dispatchUserEvent(payload []byte) {
 		}
 		var upd types.OrderUpdate = convertOrderUpdate(raw)
 		s.userMu.RLock()
-		var handlers []func(types.OrderUpdate) = s.orderHandlers
+		var handlers []*orderHandlerEntry = s.orderHandlers
 		s.userMu.RUnlock()
 		var i int
 		for i = 0; i < len(handlers); i++ {
-			handlers[i](upd)
+			handlers[i].fn(upd)
 		}
 
 	case "ACCOUNT_UPDATE":
@@ -231,11 +318,11 @@ func (s *StreamClient) dispatchUserEvent(payload []byte) {
 		}
 		var upd types.AccountUpdate = convertAccountUpdate(raw)
 		s.userMu.RLock()
-		var handlers []func(types.AccountUpdate) = s.accountHandlers
+		var handlers []*accountHandlerEntry = s.accountHandlers
 		s.userMu.RUnlock()
 		var i int
 		for i = 0; i < len(handlers); i++ {
-			handlers[i](upd)
+			handlers[i].fn(upd)
 		}
 
 	case "listenKeyExpired":

@@ -9,8 +9,14 @@ separate connection.
 
 CONTRACT (uniform for every Watch*):
   - Watch*(ctx, args..., handler, errHandler) error;
-  - the FIRST Watch call's ctx owns the connection lifetime: when it is
-    cancelled the socket closes and every subscription of this profile stops;
+  - the connection lives until StreamClient.Close (futures.Client.Close,
+    aster.Client.Close): no caller's ctx owns it, so a Watch whose ctx is
+    cancelled never stops the subscriptions of other callers;
+  - ctx scopes the subscription of THIS call: when it is cancelled, the
+    subscription leaves the connection (UNSUBSCRIBE is sent) unless the same
+    stream was subscribed again by a later call — that newer subscription
+    stays. context.Background() — the subscription lives until Close or
+    UnwatchSymbol;
   - reconnect + resubscribe are transparent; stateful streams (orderbook)
     resync automatically;
   - per-frame parse errors are logged and dropped (not delivered to
@@ -55,13 +61,16 @@ type StreamClient struct {
 	marketOnce sync.Once
 	market     *ws.Conn
 
-	// User-data stream state (stream-user.go).
+	// User-data stream state (stream-user.go). Handler lists are
+	// copy-on-write: dispatch iterates a snapshot taken under userMu.
 	userMu          sync.RWMutex
 	user            *ws.Conn
 	userStarted     bool
-	orderHandlers   []func(types.OrderUpdate)
-	accountHandlers []func(types.AccountUpdate)
-	userErrHandlers []func(error)
+	userStop        context.CancelFunc // stops the listenKey keepalive loop
+	closed          bool
+	orderHandlers   []*orderHandlerEntry
+	accountHandlers []*accountHandlerEntry
+	userErrHandlers []*errHandlerEntry
 }
 
 // newStreamClient — internal constructor.
@@ -102,10 +111,12 @@ func (s *StreamClient) marketConn() *ws.Conn {
 }
 
 // subscribeMarket — shared tail of every market Watch*: start the connection
-// on the caller's ctx and register the subscription.
+// (its lifetime does not depend on ctx — see ws.Conn.Start) and register the
+// subscription scoped by the caller's ctx.
 func (s *StreamClient) subscribeMarket(ctx context.Context, sub *ws.Subscription, errHandler func(error)) error {
-	s.marketConn().Start(ctx)
-	var err error = s.marketConn().Subscribe(sub)
+	var conn *ws.Conn = s.marketConn()
+	conn.Start(ctx)
+	var err error = conn.SubscribeContext(ctx, sub)
 	if err != nil {
 		if errHandler != nil {
 			errHandler(err)
@@ -392,6 +403,34 @@ func (s *StreamClient) WatchKline(ctx context.Context, symbol string, timeframe 
 		},
 	}
 	return s.subscribeMarket(ctx, sub, errHandler)
+}
+
+/*
+Close stops both connections of the profile (market and user data) and the
+listenKey keepalive loop. Idempotent. Watch* after Close returns
+ErrConnClosed of the transport (also delivered to errHandler).
+*/
+func (s *StreamClient) Close() error {
+	s.userMu.Lock()
+	if s.closed {
+		s.userMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	var user *ws.Conn = s.user
+	var stop context.CancelFunc = s.userStop
+	s.userMu.Unlock()
+
+	if stop != nil {
+		stop()
+	}
+	if user != nil {
+		user.Close()
+	}
+	// marketConn creates the (not yet dialled) connection if no market Watch
+	// ran, so that a market Watch after Close fails instead of dialling.
+	s.marketConn().Close()
+	return nil
 }
 
 /*

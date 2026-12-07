@@ -10,9 +10,21 @@ One Conn instance manages one endpoint for its whole lifetime:
   - raw mode (user data): connects to a URL produced by the urlFn callback
     (fresh listenKey per connect) and forwards every frame to a single handler.
 
+LIFETIME:
+  - the connection lives until Close. Start detaches the supervisor from the
+    caller's cancellation (context.WithoutCancel): the caller that happened to
+    start the connection does not own it, so cancelling its ctx (a symbol
+    switch, a resubscribe of one stream) no longer closes the socket under
+    every other subscriber;
+  - SubscribeContext ties ONE subscription to a ctx: when that ctx is
+    cancelled the subscription leaves the registry and an UNSUBSCRIBE frame is
+    sent — only if the registry still holds that very subscription (a newer
+    one of the same stream is never removed by an older caller's ctx);
+  - Start after Close is a no-op; Subscribe after Close returns ErrConnClosed.
+
 RELIABILITY:
   - supervise loop: reconnect with exponential backoff + jitter, infinite
-    retries until ctx is done;
+    retries until Close;
   - on every (re)connect: per-subscription Reset() callbacks fire BEFORE the
     socket goes live (orderbook engines drop state), then all registered
     streams are re-subscribed in batches;
@@ -26,7 +38,10 @@ RELIABILITY:
 
 CONCURRENCY:
 Thread-safe. gorilla/websocket allows one concurrent writer — all writes are
-serialized by writeMu. Handlers are invoked sequentially from the read loop:
+serialized by writeMu. subMu serializes a registry change together with its
+SUBSCRIBE/UNSUBSCRIBE frame, so a subscribe and a ctx-driven unsubscribe of
+the same stream cannot reach the wire in the order opposite to the registry
+(lock order: subMu → mu, subMu → writeMu). Handlers are invoked sequentially from the read loop:
 a slow handler delays the stream (documented contract, same as sibling SDKs).
 
 DEPENDENCIES:
@@ -90,6 +105,9 @@ type Conn struct {
 	raw    func(payload []byte)
 	logger asterlog.Logger
 
+	// subMu — see CONCURRENCY in the file header.
+	subMu sync.Mutex
+
 	mu     sync.RWMutex
 	subs   map[string]*Subscription
 	socket *websocket.Conn
@@ -140,12 +158,22 @@ func newConn(cfg Config, urlFn func(ctx context.Context) (string, error), raw fu
 	}
 }
 
-// Start launches the supervise loop. Idempotent: only the first call has
-// effect. The connection lives until ctx is cancelled or Close is called.
+/*
+Start launches the supervise loop. Idempotent: only the first call has effect.
+The connection lives until Close: ctx contributes its values only, its
+cancellation is ignored (context.WithoutCancel) — the caller that happened to
+start the connection must not tear it down for every other subscriber. Start
+after Close is a no-op.
+*/
 func (c *Conn) Start(ctx context.Context) {
 	c.startOnce.Do(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return
+		}
 		var superviseCtx context.Context
-		superviseCtx, c.cancel = context.WithCancel(ctx)
+		superviseCtx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
 		go c.supervise(superviseCtx)
 	})
 }
@@ -155,9 +183,10 @@ func (c *Conn) Close() {
 	c.mu.Lock()
 	c.closed = true
 	var socket *websocket.Conn = c.socket
+	var cancel context.CancelFunc = c.cancel
 	c.mu.Unlock()
-	if c.cancel != nil {
-		c.cancel()
+	if cancel != nil {
+		cancel()
 	}
 	if socket != nil {
 		_ = socket.Close()
@@ -198,6 +227,8 @@ func (c *Conn) Subscribe(sub *Subscription) error {
 	if sub == nil || sub.Stream == "" || sub.Handler == nil {
 		return errors.New("ws: invalid subscription")
 	}
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -212,6 +243,55 @@ func (c *Conn) Subscribe(sub *Subscription) error {
 		return nil // will subscribe on connect
 	}
 	return c.sendOp(socket, "SUBSCRIBE", []string{sub.Stream})
+}
+
+/*
+SubscribeContext is Subscribe whose subscription is scoped by ctx: once ctx is
+cancelled, the subscription leaves the registry and, when connected, the
+UNSUBSCRIBE frame is sent. A subscription that was replaced in the meantime
+(the same stream subscribed again by another call) is left alone — only the
+very subscription registered here is removed. A ctx that can never be
+cancelled (context.Background) costs nothing: no callback is armed.
+*/
+func (c *Conn) SubscribeContext(ctx context.Context, sub *Subscription) error {
+	var err error = c.Subscribe(sub)
+	if err != nil {
+		return err
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return nil
+	}
+	context.AfterFunc(ctx, func() {
+		if detachErr := c.detach(sub); detachErr != nil && !errors.Is(detachErr, ErrConnClosed) {
+			c.logger.Debug("ws: unsubscribe on ctx cancel failed",
+				asterlog.Str("stream", sub.Stream), asterlog.Err(detachErr))
+		}
+	})
+	return nil
+}
+
+// detach removes sub if it is still the registered subscription of its
+// stream and, when connected, sends UNSUBSCRIBE.
+func (c *Conn) detach(sub *Subscription) error {
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrConnClosed
+	}
+	if c.subs[sub.Stream] != sub {
+		c.mu.Unlock()
+		return nil
+	}
+	delete(c.subs, sub.Stream)
+	var socket *websocket.Conn = c.socket
+	c.mu.Unlock()
+
+	if socket == nil {
+		return nil
+	}
+	return c.sendOp(socket, "UNSUBSCRIBE", []string{sub.Stream})
 }
 
 // Streams returns the names of all registered subscriptions.
@@ -229,6 +309,8 @@ func (c *Conn) Streams() []string {
 // Unsubscribe removes a stream subscription and, when connected, sends the
 // UNSUBSCRIBE frame.
 func (c *Conn) Unsubscribe(stream string) error {
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -244,7 +326,7 @@ func (c *Conn) Unsubscribe(stream string) error {
 	return c.sendOp(socket, "UNSUBSCRIBE", []string{stream})
 }
 
-// supervise — reconnect loop with backoff + jitter.
+// supervise — reconnect loop with backoff + jitter. Runs until Close.
 func (c *Conn) supervise(ctx context.Context) {
 	var backoff time.Duration = c.cfg.ReconnectInitialBackoff
 	for {

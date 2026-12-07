@@ -13,7 +13,8 @@ MAIN FUNCTIONS:
   - (Client).Futures()    : returns the Futures-profile sub-client.
                             Created lazily on first access.
   - (Client).Close()      : gracefully shuts down background operations (WS
-                            streams, connection pools). Non-blocking.
+                            streams of the sub-clients created by Futures() /
+                            Spot(), connection pools). Non-blocking.
 
 MAIN ENTITIES:
   - Client                : root SDK object.
@@ -48,6 +49,18 @@ type Client struct {
 
 	spotOnce sync.Once
 	spotVal  any
+
+	// closeMu guards closed and subClosers: the sub-clients created by
+	// Futures() / Spot() that own background resources (WS connections).
+	closeMu    sync.Mutex
+	closed     bool
+	subClosers []subClientCloser
+}
+
+// subClientCloser — a sub-client with background resources to release on
+// Client.Close (futures.Client implements it).
+type subClientCloser interface {
+	Close() error
 }
 
 // NewClient creates the root SDK client. cfg goes through withDefaults + validate.
@@ -115,14 +128,45 @@ func (c *Client) Signer() *auth.Signer { return c.signer }
 // REST returns the internal/rest.Client (for internal SDK sub-packages).
 func (c *Client) REST() *rest.Client { return c.rest }
 
-// Close releases resources (idle HTTP connections). Safe to call multiple times.
-// WS streams terminate on cancellation of their contexts.
+// Close releases resources: the WS connections of the sub-clients created by
+// Futures() / Spot() and idle HTTP connections. Safe to call multiple times.
+// WS streams live until Close — cancelling the ctx of a Watch* call removes
+// only that call's subscription.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
+	c.closeMu.Lock()
+	c.closed = true
+	var closers []subClientCloser = c.subClosers
+	c.subClosers = nil
+	c.closeMu.Unlock()
+
+	var i int
+	for i = 0; i < len(closers); i++ {
+		_ = closers[i].Close()
+	}
 	c.rest.Close()
 	return nil
+}
+
+// registerSubClient remembers a freshly created sub-client for Close. A
+// sub-client created after Close is closed at once.
+func (c *Client) registerSubClient(v any) {
+	var closer subClientCloser
+	var ok bool
+	closer, ok = v.(subClientCloser)
+	if !ok {
+		return
+	}
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		_ = closer.Close()
+		return
+	}
+	c.subClosers = append(c.subClosers, closer)
+	c.closeMu.Unlock()
 }
 
 // futuresClientFactory — futures client builder function. Registered by the
@@ -154,6 +198,7 @@ func (c *Client) Futures() any {
 			return
 		}
 		c.futuresVal = futuresClientFactory(c)
+		c.registerSubClient(c.futuresVal)
 	})
 	return c.futuresVal
 }
@@ -194,6 +239,7 @@ func (c *Client) Spot() any {
 			return
 		}
 		c.spotVal = spotClientFactory(c)
+		c.registerSubClient(c.spotVal)
 	})
 	return c.spotVal
 }
