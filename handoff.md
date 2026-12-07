@@ -94,6 +94,11 @@ Key protocol facts (versus Binance Futures, which Aster V3 copies):
   previous behaviour); REST HTTP/2 health check (PING after 1 s without incoming frames, closed if
   unanswered in 2 s); reconnect backoff restarts after a connection that lived ≥ 30 s. The desk
   core sets `WS.PingInterval` 5 s + `WS.ReadTimeout` 8 s (Aster answers pings in ~0.33 s).
+- ✅ **v1.2.0** (2026-12-07) — WS connection lifetime: market and user-data connections and the
+  listenKey keepalive live until `Close` (new `futures.Client.Close`; `aster.Client.Close` now
+  closes the WS connections of its sub-clients). Before, the ctx of the FIRST `Watch*` owned them
+  and its cancellation closed the socket under every other subscriber. The ctx of a `Watch*` now
+  removes only its own subscription / handlers; `Watch*` after `Close` returns `ErrConnClosed`.
 
 Done ✅
 - Repo renamed aster-go → go-aster (GitHub + local symlink `aster-go`).
