@@ -109,7 +109,8 @@ chain-style builders. All prices/quantities are `shopspring/decimal`.
 - **Stream**: `WatchOrderbook` (engine-backed, auto-resync), `WatchSpread`,
   `WatchMarkPrice`, `WatchAggTrades`, `WatchMiniTicker`, `WatchKline`,
   `WatchOrderUpdates`, `WatchAccountUpdates` (listenKey lifecycle is fully
-  automatic), `UnwatchSymbol`.
+  automatic), `OnUserStreamReconnect` (callback on every (re)connect of the
+  user-data socket), `UnwatchSymbol`.
 
 ## Reliability contract
 

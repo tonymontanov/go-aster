@@ -99,6 +99,14 @@ Key protocol facts (versus Binance Futures, which Aster V3 copies):
   closes the WS connections of its sub-clients). Before, the ctx of the FIRST `Watch*` owned them
   and its cancellation closed the socket under every other subscriber. The ctx of a `Watch*` now
   removes only its own subscription / handlers; `Watch*` after `Close` returns `ErrConnClosed`.
+- ✅ **v1.3.0** (2026-12-08) — user-data reconnect hook: `futures.StreamClient.OnUserStreamReconnect(fn)
+  (remove func())` fires on every successful (re)connect of the user-data socket (the first one, a
+  redial after a dropped socket, after `listenKeyExpired` or a failed keepalive), synchronously on the
+  supervisor goroutine, without SDK locks held, before the first frame of the new socket is
+  dispatched; a callback registered before the stream starts receives the first connect too.
+  Before, a consumer could not learn that the socket had been redialled, and events the venue does
+  not replay were recovered only by its periodic REST polling. Transport: optional
+  `internal/ws.Config.OnConnect`.
 
 Done ✅
 - Repo renamed aster-go → go-aster (GitHub + local symlink `aster-go`).
@@ -139,9 +147,10 @@ Done (desk side) ✅
   `passphrase` = master wallet address (→ Config.User, optional). The
   previous mapping (api_key = master wallet) was the root cause of the
   "signer address does not match the private key" startup loop.
-- SDK v1.1 candidate: expose a user-data reconnect hook so the desk
-  connector can re-seed WatchOpenOrders state after SDK-internal
-  reconnects (currently covered by OBM periodic REST sync).
+- (done in v1.3.0: `OnUserStreamReconnect`) SDK v1.1 candidate: expose a
+  user-data reconnect hook so the desk connector can re-seed
+  WatchOpenOrders state after SDK-internal reconnects (currently covered
+  by OBM periodic REST sync).
 
 Planned 📋
 - (done 2026-09-02) v1.0.0 tagged after the desk's full strategy run;
