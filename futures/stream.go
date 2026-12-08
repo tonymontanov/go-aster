@@ -71,6 +71,7 @@ type StreamClient struct {
 	orderHandlers   []*orderHandlerEntry
 	accountHandlers []*accountHandlerEntry
 	userErrHandlers []*errHandlerEntry
+	userConnHooks   []*connectHookEntry
 }
 
 // newStreamClient — internal constructor.

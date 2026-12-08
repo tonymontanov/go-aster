@@ -28,6 +28,9 @@ RELIABILITY:
   - on every (re)connect: per-subscription Reset() callbacks fire BEFORE the
     socket goes live (orderbook engines drop state), then all registered
     streams are re-subscribed in batches;
+  - optional Config.OnConnect fires after every successful (re)connect, once
+    the socket is up and before its first frame is read (the user-data
+    stream uses it to tell consumers that events may have been missed);
   - server pings (every ~5 min) are answered with pongs and refresh the read
     deadline; any received frame refreshes it too;
   - optional client pings (Config.PingInterval): the server's pong refreshes
@@ -82,6 +85,15 @@ type Config struct {
 	WriteBufferSize         int
 	SubscribeBatchSize      int
 	SubscribeInterval       time.Duration
+	// OnConnect — optional hook invoked after every successful connection
+	// cycle, the first one included: dial ok, socket published and the
+	// resubscribe ops (market mode) written. It runs SYNCHRONOUSLY on the
+	// supervisor goroutine, without any Conn lock held, before the read loop
+	// of the new socket starts: no frame of the new socket is dispatched
+	// until it returns. It must be fast and must not block. It is NOT
+	// invoked when the URL callback, the dial or the resubscribe write
+	// failed, nor when Close won the race against the dial. nil → no-op.
+	OnConnect func()
 }
 
 // Subscription — one stream subscription (market mode).
@@ -423,6 +435,13 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 
 	if err = c.resubscribe(socket, subsCopy); err != nil {
 		return err
+	}
+
+	// The connection cycle is complete: tell the owner before the first frame
+	// of the new socket is read, so a consumer can mark its state as possibly
+	// stale ahead of the events that follow.
+	if c.cfg.OnConnect != nil {
+		c.cfg.OnConnect()
 	}
 
 	// Close the socket when ctx is cancelled so the blocking ReadMessage

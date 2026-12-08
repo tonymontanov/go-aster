@@ -25,6 +25,14 @@ first Watch* call only starts them, its ctx does not own them. The ctx of
 every Watch* call scopes ITS handlers: when it is cancelled, the handler and
 the errHandler registered by that call are removed (other handlers stay; the
 connection stays up even with no handlers left, until Close).
+
+RECONNECT HOOK:
+The venue does not replay events that happened while the socket was down.
+OnUserStreamReconnect callbacks fire on every successful (re)connect of the
+user-data socket — the first one, a redial after a dropped socket, after
+listenKeyExpired or a failed keepalive — before the first frame of the new
+socket is dispatched, so a consumer can re-seed open orders / positions over
+REST.
 */
 
 package futures
@@ -120,12 +128,58 @@ func (s *StreamClient) WatchAccountUpdates(ctx context.Context, handler func(typ
 	return nil
 }
 
+/*
+OnUserStreamReconnect registers fn to be called after every successful
+(re)connect of the user-data socket: the first connect, a redial after a
+dropped socket, a redial after listenKeyExpired or a failed keepalive. Order
+and account events that happened while the socket was down are NOT replayed
+by the venue: use this callback to re-seed open orders / positions over REST.
+
+Any number of callbacks may be registered, also before the user-data stream
+is started (such a callback receives the first connect too); a callback
+registered while the socket is up fires from the next reconnect on. They run
+in registration order on the connection's supervisor goroutine, without any
+SDK lock held, BEFORE the first frame of the new socket is dispatched — fn
+must be fast and must not block (hand REST work off to another goroutine).
+Registering does not start the user-data stream. The returned func removes
+the callback (idempotent); a nil fn registers nothing.
+*/
+func (s *StreamClient) OnUserStreamReconnect(fn func()) (remove func()) {
+	if fn == nil {
+		return func() {}
+	}
+	var entry *connectHookEntry = &connectHookEntry{fn: fn}
+	s.userMu.Lock()
+	s.userConnHooks = append(s.userConnHooks, entry)
+	s.userMu.Unlock()
+	return func() {
+		s.userMu.Lock()
+		s.userConnHooks = withoutEntry(s.userConnHooks, entry)
+		s.userMu.Unlock()
+	}
+}
+
+// notifyUserConnect runs the OnUserStreamReconnect callbacks. Wired into the
+// user-data connection as ws.Config.OnConnect; iterates a snapshot taken
+// under userMu, so callbacks run without the lock.
+func (s *StreamClient) notifyUserConnect() {
+	s.userMu.RLock()
+	var hooks []*connectHookEntry = s.userConnHooks
+	s.userMu.RUnlock()
+	var i int
+	for i = 0; i < len(hooks); i++ {
+		hooks[i].fn()
+	}
+}
+
 // orderHandlerEntry / accountHandlerEntry / errHandlerEntry — one handler
 // registered by one Watch* call. The pointer is the identity by which the
-// call's ctx removes exactly its own handler.
+// call's ctx removes exactly its own handler. connectHookEntry — one
+// OnUserStreamReconnect callback, removed by the same pointer identity.
 type orderHandlerEntry struct{ fn func(types.OrderUpdate) }
 type accountHandlerEntry struct{ fn func(types.AccountUpdate) }
 type errHandlerEntry struct{ fn func(error) }
+type connectHookEntry struct{ fn func() }
 
 // newErrHandlerEntry wraps a non-nil errHandler; nil stays nil.
 func newErrHandlerEntry(errHandler func(error)) *errHandlerEntry {
@@ -197,7 +251,9 @@ func (s *StreamClient) ensureUserStreamLocked(ctx context.Context) {
 		return wsBase + "/ws/" + key, nil
 	}
 
-	s.user = ws.NewRawConn(toWsConfig(cfg), urlFn, s.dispatchUserEvent, cfg.Logger, cfg.Metrics)
+	var wsCfg ws.Config = toWsConfig(cfg)
+	wsCfg.OnConnect = s.notifyUserConnect
+	s.user = ws.NewRawConn(wsCfg, urlFn, s.dispatchUserEvent, cfg.Logger, cfg.Metrics)
 	s.user.Start(ctx)
 	var keepaliveCtx context.Context
 	keepaliveCtx, s.userStop = context.WithCancel(context.WithoutCancel(ctx))
