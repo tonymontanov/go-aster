@@ -108,6 +108,11 @@ Key protocol facts (versus Binance Futures, which Aster V3 copies):
   not replay were recovered only by its periodic REST polling. Transport: optional
   `internal/ws.Config.OnConnect`.
 
+- **v1.3.1** (2026-12-11) — a failed market SUBSCRIBE write removes the failed
+  registration and restores the previous handler for that stream, if present. Reconnect replays
+  the committed registry. Cancelling the previous owner after a successful replacement leaves
+  the replacement active. Covered by local WebSocket tests.
+
 Done ✅
 - Repo renamed aster-go → go-aster (GitHub + local symlink `aster-go`).
 - Root package (Client/Config/aliases/RateLimitEvent).

@@ -104,7 +104,7 @@ type Subscription struct {
 	// Handler — receives the raw event payload (already unwrapped from the
 	// combined envelope). Called sequentially from the read loop.
 	Handler func(payload []byte)
-	// Reset — optional; called before every (re)subscribe so that stateful
+	// Reset — optional; called before reading frames after (re)subscribe so that stateful
 	// consumers (orderbook engine) drop state accumulated on the previous
 	// socket. May be nil.
 	Reset func()
@@ -246,15 +246,25 @@ func (c *Conn) Subscribe(sub *Subscription) error {
 		c.mu.Unlock()
 		return ErrConnClosed
 	}
+	var previous *Subscription = c.subs[sub.Stream]
 	c.subs[sub.Stream] = sub
 	var socket *websocket.Conn = c.socket
 	c.mu.Unlock()
-	c.cSub.Inc()
-
-	if socket == nil {
-		return nil // will subscribe on connect
+	if socket != nil {
+		if err := c.sendOp(socket, "SUBSCRIBE", []string{sub.Stream}); err != nil {
+			// subMu excludes replacements, context detach and reconnect replay.
+			c.mu.Lock()
+			if previous == nil {
+				delete(c.subs, sub.Stream)
+			} else {
+				c.subs[sub.Stream] = previous
+			}
+			c.mu.Unlock()
+			return err
+		}
 	}
-	return c.sendOp(socket, "SUBSCRIBE", []string{sub.Stream})
+	c.cSub.Inc()
+	return nil
 }
 
 /*
@@ -391,12 +401,13 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 		return err
 	}
 
-	// Publish the socket and reset stateful subscribers BEFORE any frame of
-	// the new connection is processed, so reconnect cannot mix old and new
-	// state (orderbook engines must resync from a fresh snapshot).
+	// Replay and registry mutations share subMu so a reconnect cannot replay
+	// a provisional handler from a failed write or overtake a later unsubscribe.
+	c.subMu.Lock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		c.subMu.Unlock()
 		_ = socket.Close()
 		return nil
 	}
@@ -404,12 +415,11 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 	var subsCopy []*Subscription = make([]*Subscription, 0, len(c.subs))
 	var sub *Subscription
 	for _, sub = range c.subs {
-		if sub.Reset != nil {
-			sub.Reset()
-		}
 		subsCopy = append(subsCopy, sub)
 	}
 	c.mu.Unlock()
+	err = c.resubscribe(socket, subsCopy)
+	c.subMu.Unlock()
 
 	defer func() {
 		c.mu.Lock()
@@ -433,8 +443,14 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 		return socket.SetReadDeadline(time.Now().Add(c.cfg.ReadTimeout))
 	})
 
-	if err = c.resubscribe(socket, subsCopy); err != nil {
+	if err != nil {
 		return err
+	}
+	// Reset state before the first new frame, outside the registry locks.
+	for _, sub = range subsCopy {
+		if sub.Reset != nil {
+			sub.Reset()
+		}
 	}
 
 	// The connection cycle is complete: tell the owner before the first frame

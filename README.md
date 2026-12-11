@@ -110,7 +110,8 @@ chain-style builders. All prices/quantities are `shopspring/decimal`.
   `WatchMarkPrice`, `WatchAggTrades`, `WatchMiniTicker`, `WatchKline`,
   `WatchOrderUpdates`, `WatchAccountUpdates` (listenKey lifecycle is fully
   automatic), `OnUserStreamReconnect` (callback on every (re)connect of the
-  user-data socket), `UnwatchSymbol`.
+  user-data socket), `UnwatchSymbol`. A failed market SUBSCRIBE write restores the previous
+  registration for that stream, if present. A disconnected client buffers successful registrations for replay.
 
 ## Reliability contract
 

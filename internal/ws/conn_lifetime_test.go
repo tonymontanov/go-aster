@@ -132,3 +132,55 @@ func TestConn_StartAfterClose_IsNoop(t *testing.T) {
 		t.Fatalf("SubscribeContext after Close: got %v, want ErrConnClosed", err)
 	}
 }
+
+// A closed transport deterministically rejects the write without running a
+// supervisor. A later reconnect uses the registry left by that failure.
+func TestSubscribeContextWriteFailureRestoresRegistry(t *testing.T) {
+	var server *testWsServer = newTestWsServer(t)
+	var c *Conn = NewConn(testConfig(), func(context.Context) (string, error) { return server.url(), nil }, nil, nil)
+	defer c.Close()
+	var originalFrames atomic.Int64
+	var original *Subscription = &Subscription{Stream: "existing", Handler: func([]byte) { originalFrames.Add(1) }}
+	var owner context.Context
+	var cancelOwner context.CancelFunc
+	owner, cancelOwner = context.WithCancel(t.Context())
+	defer cancelOwner()
+	if err := c.SubscribeContext(owner, original); err != nil {
+		t.Fatal(err)
+	}
+	var broken *websocket.Conn
+	var err error
+	broken, _, err = websocket.DefaultDialer.Dial(server.url(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = server.waitConn(t)
+	_ = broken.Close()
+	c.socket = broken
+	var failed context.Context
+	var cancelFailed context.CancelFunc
+	failed, cancelFailed = context.WithCancel(t.Context())
+	defer cancelFailed()
+	for _, stream := range []string{"existing", "fresh"} {
+		if err = c.SubscribeContext(failed, &Subscription{Stream: stream, Handler: func([]byte) { t.Error("failed handler received a frame") }}); err == nil {
+			t.Fatal("expected write error")
+		}
+	}
+	cancelFailed()
+	if c.registered("existing") != original || c.registered("fresh") != nil {
+		t.Fatal("failed write changed the registry")
+	}
+	c.socket = nil
+	c.Start(t.Context())
+	var live *websocket.Conn = server.waitConn(t)
+	server.waitFrameContaining(t, "existing")
+	if err = live.WriteMessage(websocket.TextMessage, []byte(`{"stream":"existing","data":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "restored handler", func() bool { return originalFrames.Load() == 1 })
+	cancelOwner()
+	server.waitFrameContaining(t, "UNSUBSCRIBE")
+	if c.registered("existing") != nil {
+		t.Fatal("original owner could not detach")
+	}
+}
